@@ -1,0 +1,36 @@
+FROM alpine:3.23 AS hev-builder
+
+ARG HEV_VERSION=2.19.0
+
+RUN apk add --no-cache \
+    git make gcc musl-dev linux-headers
+
+RUN git clone --recursive \
+    --branch "${HEV_VERSION}" \
+    https://github.com/heiher/hev-socks5-tunnel.git /src
+
+WORKDIR /src
+
+RUN make
+
+FROM ghcr.io/mjoneidi62-rgb/mikrotik-aether-client:v2.5.0
+
+RUN apk add --no-cache iptables iproute2
+
+COPY --from=hev-builder \
+    /src/bin/hev-socks5-tunnel \
+    /usr/local/bin/hev-socks5-tunnel
+
+COPY entrypoint-tun.sh /usr/local/bin/entrypoint-tun.sh
+
+RUN chmod +x /usr/local/bin/entrypoint-tun.sh
+
+ENV TUN_ENABLE=1
+ENV TUN_MTU=1400
+ENV TUN_TABLE=200
+ENV SOCKS_PORT=1819
+ENV TUN_LOG_LEVEL=info
+
+WORKDIR /data
+
+ENTRYPOINT ["/usr/local/bin/entrypoint-tun.sh"]
