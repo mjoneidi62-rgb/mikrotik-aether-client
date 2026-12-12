@@ -1,0 +1,13 @@
+FROM rust:slim-trixie AS build
+RUN apt-get update && apt-get install -y --no-install-recommends git python3 build-essential cmake clang libclang-dev pkg-config libssl-dev perl golang-go ca-certificates && rm -rf /var/lib/apt/lists/*
+WORKDIR /work
+RUN git clone --recursive --branch v2.5.0 https://github.com/CluvexStudio/Aether.git upstream && test "$(git -C upstream rev-parse HEAD)" = 88393a60b4976f334446ce59f125fa7426fa4ec7
+COPY native_tun.rs apply-native.py ./
+RUN python3 apply-native.py && cargo build --release --manifest-path upstream/aether/Cargo.toml --bin aether
+FROM debian:trixie-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates iproute2 iptables && rm -rf /var/lib/apt/lists/*
+COPY --from=build /work/upstream/aether/target/release/aether /usr/local/bin/aether
+COPY entrypoint-native.sh /usr/local/bin/entrypoint-native.sh
+RUN chmod +x /usr/local/bin/entrypoint-native.sh && mkdir /data
+WORKDIR /data
+ENTRYPOINT ["/usr/local/bin/entrypoint-native.sh"]
