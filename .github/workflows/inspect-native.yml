@@ -1,0 +1,41 @@
+name: Inspect Native TUN Source
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download exact Aether source
+        run: |
+          git clone --branch v2.5.0 \
+            --depth 1 \
+            https://github.com/CluvexStudio/Aether.git \
+            upstream
+
+          cd upstream
+          test "$(git rev-parse HEAD)" = \
+            "88393a60b4976f334446ce59f125fa7426fa4ec7"
+
+      - name: Collect source files
+        run: |
+          mkdir -p native-source
+
+          cp -r upstream/aether/src native-source/
+          cp upstream/aether/Cargo.toml native-source/
+
+          if [ -f upstream/aether/Cargo.lock ]; then
+            cp upstream/aether/Cargo.lock native-source/
+          fi
+
+      - name: Upload source artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: aether-native-source
+          path: native-source/
+          retention-days: 7
