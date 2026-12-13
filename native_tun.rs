@@ -1,5 +1,5 @@
 use super::{masque::masque_startup_timeout, masque_tunnel_mtu};
-use crate::{account, error::{AetherError, Result}, noize, quic};
+use crate::{account, masque_h2, consts, error::{AetherError, Result}, noize, quic};
 use std::{fs::{File, OpenOptions}, io::{self, Read, Write}, net::{IpAddr, SocketAddr}, os::unix::{fs::OpenOptionsExt, io::AsRawFd}, process::Command};
 use tokio::io::unix::AsyncFd;
 
@@ -37,8 +37,21 @@ pub(super) async fn run(identity: &account::Identity, peer: SocketAddr, ech: Opt
     let quic::Channels { outbound_tx, mut inbound_rx, ctrl_tx: _ctrl } = chans;
     let (addr_tx, mut addr_rx) = tokio::sync::mpsc::channel(8);
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let mut task = if masque_h2::enabled() {
+        let peer = masque_h2::h2_peer(peer);
+        let cfg = masque_h2::H2TunnelConfig {
+            peer, sni: crate::sni::current()?, authority: quic::default_authority().to_string(),
+            path: quic::default_path().to_string(), cert_pem: identity.cert_pem.clone(),
+            key_pem: identity.key_pem.clone(), local_ipv4: ipv4, quiet: false,
+            pin_endpoint: true, expected_pins: consts::MASQUE_PINS, ech_config_list: ech,
+        };
+        log::info!("[native-tun] HTTP/2 TCP to {peer}");
+        tokio::spawn(masque_h2::run(cfg, internals, Some(addr_tx), Some(ready_tx)))
+    } else {
+        log::info!("[native-tun] HTTP/3 QUIC to {peer}");
     let cfg = quic::TunnelConfig { peer, sni: crate::sni::current()?, authority: quic::default_authority().to_string(), path: quic::default_path().to_string(), cert_pem: identity.cert_pem.clone(), key_pem: identity.key_pem.clone(), ech_config_list: ech, noize, local_ipv4: ipv4, quiet: false, max_datagram: quic::MAX_DATAGRAM_SIZE, opener: crate::opener::current()? };
-    let mut task = tokio::spawn(quic::run(cfg, internals, Some(addr_tx), Some(ready_tx)));
+    tokio::spawn(quic::run(cfg, internals, Some(addr_tx), Some(ready_tx)))
+    };
     let mut guard = crate::relay::TaskGuard::new();
     guard.push(task.abort_handle());
     tokio::time::timeout(masque_startup_timeout(), ready_rx).await.map_err(|_| AetherError::Masque("native startup timeout".into()))?.map_err(|_| AetherError::Masque("native startup closed".into()))?;

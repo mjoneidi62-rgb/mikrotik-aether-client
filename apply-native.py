@@ -7,8 +7,8 @@ p.write_text(s.replace('pub mod masque;', 'pub mod masque;\n#[cfg(target_os = "l
 p = root/'masque.rs'; s = p.read_text(); start = s.index('pub(crate) async fn run_masque_tunnel('); pos = s.index('    let h2 = masque_h2::enabled();',start)
 s = s[:pos]+'''    #[cfg(target_os = "linux")]
     if crate::settings::var("AETHER_NATIVE_TUN").ok().as_deref() == Some("1") {
-        if masque_h2::enabled() || crate::handoff::via().is_some() {
-            return Err(AetherError::Masque("native alpha supports direct HTTP/3 only".into()));
+        if crate::handoff::via().is_some() {
+            return Err(AetherError::Masque("native alpha does not support handshake handoff".into()));
         }
         return super::native_tun::run(identity, peer, ech, noize).await;
     }
