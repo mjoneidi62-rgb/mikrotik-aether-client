@@ -1,0 +1,126 @@
+name: Build Native Alpha 3 Lite ARM64
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish tested Lite tag to GHCR (explicit opt-in)
+        type: boolean
+        default: false
+      source_image:
+        description: Original Native3 ARM64 image (tag or pinned digest)
+        type: string
+        default: ghcr.io/mjoneidi62-rgb/mikrotik-aether-client:v2.5.0-native-alpha.3-arm64
+permissions:
+  contents: read
+  packages: write
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    env:
+      LOCAL_IMAGE: aether-native3-lite:test
+      LITE_TAG: ghcr.io/mjoneidi62-rgb/mikrotik-aether-client:v2.5.0-native-alpha.3-lite-arm64
+      SOURCE_IMAGE: ${{ inputs.source_image }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Resolve original image and require ARM64
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker pull --platform linux/arm64 "$SOURCE_IMAGE"
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$SOURCE_IMAGE")" = linux/arm64
+          ref="$(docker image inspect --format '{{index .RepoDigests 0}}' "$SOURCE_IMAGE")"
+          [[ "$ref" =~ ^ghcr\.io/mjoneidi62-rgb/mikrotik-aether-client@sha256:[0-9a-f]{64}$ ]]
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          echo "Original image: $ref" >> "$GITHUB_STEP_SUMMARY"
+      - name: Build Lite without recompilation
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.native3-lite
+          platforms: linux/arm64
+          build-args: NATIVE3_IMAGE=${{ steps.source.outputs.ref }}
+          load: true
+          push: false
+          provenance: false
+          sbom: false
+          tags: aether-native3-lite:test
+      - name: Verify identical source binary and entrypoint
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          docker run --rm --entrypoint sha256sum "$SOURCE_IMAGE" /usr/local/bin/aether /usr/local/bin/entrypoint-native.sh > results/original.sha256
+          docker run --rm --entrypoint sha256sum "$LOCAL_IMAGE" /usr/local/bin/aether /usr/local/bin/entrypoint-native.sh > results/lite.sha256
+          diff -u results/original.sha256 results/lite.sha256
+          docker run --rm --entrypoint cat "$LOCAL_IMAGE" /usr/share/aether-lite/ldd.txt | tee results/ldd.txt
+          docker run --rm --entrypoint cat "$LOCAL_IMAGE" /usr/share/aether-lite/debian-packages.tsv > results/debian-packages.tsv
+          docker run --rm --entrypoint apk "$LOCAL_IMAGE" info -vv > results/alpine-packages.txt
+          docker run --rm --entrypoint /usr/local/bin/aether "$LOCAL_IMAGE" --help > results/aether-help.txt
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$LOCAL_IMAGE")" = linux/arm64
+      - name: Test networking tools in isolated namespace (not a RouterOS tunnel test)
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --network none --cap-add NET_ADMIN \
+            --entrypoint /bin/sh "$LOCAL_IMAGE" -ec '
+              if ! iptables -L -n >/dev/null 2>&1 || ! iptables -t nat -L -n >/dev/null 2>&1 || ! ip6tables -L -n >/dev/null 2>&1; then
+                ln -sf /usr/sbin/iptables-legacy /usr/sbin/iptables
+                ln -sf /usr/sbin/ip6tables-legacy /usr/sbin/ip6tables
+              fi
+              iptables -P FORWARD DROP
+              ip6tables -P FORWARD DROP
+              ip link add testwan type dummy
+              ip link add tun0 type dummy
+              iptables -A FORWARD -i testwan -o tun0 -j ACCEPT
+              iptables -A FORWARD -i tun0 -o testwan -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+              iptables -t nat -A POSTROUTING -o tun0 -j MASQUERADE
+              iptables -t mangle -A FORWARD -o tun0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+              ip -4 route replace blackhole default metric 32767 table 200
+              ip -4 rule add pref 1000 iif testwan lookup 200
+              ip -4 rule add pref 1001 oif tun0 lookup 200
+              ip -4 route show table 200
+              ip -4 rule show
+              ping -4 -I lo -c 1 -W 2 127.0.0.1
+              iptables -S FORWARD
+              iptables -t nat -S
+              iptables -t mangle -S
+            ' | tee results/network-tools.txt
+      - name: Measure extracted size and enforce NAND budget
+        shell: bash
+        run: |
+          set -euo pipefail
+          id="$(docker create "$LOCAL_IMAGE")"
+          trap 'docker rm -f "$id" >/dev/null' EXIT
+          docker export "$id" -o rootfs.tar
+          bytes="$(docker image inspect --format '{{.Size}}' "$LOCAL_IMAGE")"
+          python3 lite/measure.py rootfs.tar --image-bytes "$bytes" --output results/size-report.json
+          cat results/size-report.json >> "$GITHUB_STEP_SUMMARY"
+          rm -f rootfs.tar rootfs.tar.gz
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native3-lite-arm64-diagnostics
+          path: results/
+          if-no-files-found: warn
+      - name: Export offline Docker archive after checks
+        run: docker save -o aether-native3-lite-arm64.tar "$LOCAL_IMAGE"
+      - name: Upload installable image archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: aether-native3-lite-arm64-image
+          path: aether-native3-lite-arm64.tar
+          compression-level: 6
+      - name: Publish only Lite tag after checks
+        if: inputs.publish
+        run: |
+          docker tag "$LOCAL_IMAGE" "$LITE_TAG"
+          docker push "$LITE_TAG"
