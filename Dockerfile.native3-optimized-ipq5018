@@ -20,13 +20,18 @@ RUN install -m755 upstream/aether/target/armv7-unknown-linux-gnueabihf/release/a
     && { rustc -vV; printf '%s\n' "$CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_RUSTFLAGS" "$CFLAGS" "$CXXFLAGS"; git -C upstream rev-parse HEAD; sha256sum native_tun3.rs apply-native3.py; readelf -h -A -d /usr/local/bin/aether; } > /out/usr/share/aether-lite/optimized-build.txt \
     && cargo tree --locked --manifest-path upstream/aether/Cargo.toml --target armv7-unknown-linux-gnueabihf > /out/usr/share/aether-lite/cargo-tree.txt
 
-FROM alpine:3.23
+FROM alpine:3.23 AS runtime-base
 LABEL org.opencontainers.image.title="Aether Native3 experimental IPQ5018 NEON" \
       org.opencontainers.image.version="2.5.0-native-alpha.3-opt-ipq5018-armv7" \
       org.opencontainers.image.source="https://github.com/mjoneidi62-rgb/mikrotik-aether-client"
 RUN apk add --no-cache ca-certificates iproute2-minimal iptables iptables-legacy iputils-ping \
     && mkdir -p /data \
     && printf 'passwd: files\ngroup: files\nshadow: files\nhosts: files dns\n' > /etc/nsswitch.conf
+# Kernel-dependent firewall tests belong to a disposable runtime namespace.
+RUN set -ex; test "$(apk --print-arch)" = armv7; ip -V; ping -V; \
+    for tool in iptables ip6tables iptables-legacy ip6tables-legacy; do test -x "$(command -v "$tool")"; done
+
+FROM runtime-base AS final
 COPY --from=build /out/ /
 COPY --chmod=755 lite-armv7/cpu-sample.sh /usr/local/bin/aether-cpu-sample
 COPY --chmod=755 optimized-ipq5018/check-cpu.sh /usr/local/bin/aether-check-cpu
@@ -37,9 +42,5 @@ RUN test "$(apk --print-arch)" = armv7 \
     && /bin/sh -n /usr/local/bin/entrypoint-native.sh \
     && /bin/sh -n /usr/local/bin/entrypoint-optimized.sh \
     && /usr/local/bin/aether --help >/dev/null \
-    && ip -V && ping -V \
-    && command -v iptables \
-    && command -v ip6tables \
-    && iptables-legacy --version \
-    && ip6tables-legacy --version
+    && ip -V && ping -V
 ENTRYPOINT ["/usr/local/bin/entrypoint-optimized.sh"]
