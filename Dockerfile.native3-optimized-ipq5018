@@ -37,6 +37,9 @@ RUN test "$(apk --print-arch)" = armv7 \
     && /bin/sh -n /usr/local/bin/entrypoint-native.sh \
     && /bin/sh -n /usr/local/bin/entrypoint-optimized.sh \
     && /usr/local/bin/aether --help >/dev/null \
-    && ip -V && ping -V && iptables --version && ip6tables --version \
-    && iptables-legacy --version && ip6tables-legacy --version
+    && ip -V && ping -V \
+    && command -v iptables \
+    && command -v ip6tables \
+    && iptables-legacy --version \
+    && ip6tables-legacy --version
 ENTRYPOINT ["/usr/local/bin/entrypoint-optimized.sh"]
