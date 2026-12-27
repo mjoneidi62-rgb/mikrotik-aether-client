@@ -2,8 +2,12 @@ name: Build Native Alpha 3 Optimized IPQ5018 ARM32
 on:
   workflow_dispatch:
     inputs:
+      preflight_only:
+        description: Only test Alpine ARMv7 tools and CI networking (no Rust build)
+        type: boolean
+        default: false
       publish:
-        description: Publish experimental IPQ5018 tag to GHCR (explicit opt-in)
+        description: Publish experimental tag only if all CI checks pass
         type: boolean
         default: false
       free_mib:
@@ -19,35 +23,77 @@ jobs:
     timeout-minutes: 180
     env:
       LOCAL_IMAGE: aether-native3-opt-ipq5018-armv7:test
+      PREFLIGHT_IMAGE: aether-native3-opt-ipq5018-armv7:preflight
       LITE_TAG: ghcr.io/mjoneidi62-rgb/mikrotik-aether-client:v2.5.0-native-alpha.3-opt-ipq5018-armv7
       FREE_MIB: ${{ inputs.free_mib }}
     steps:
       - uses: actions/checkout@v4
+      - name: Check all build inputs before compilation
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p results
+          for f in native_tun3.rs apply-native3.py entrypoint-native3.sh \
+            lite-armv7/collect-runtime.sh lite-armv7/cpu-sample.sh lite-armv7/measure.py \
+            optimized-ipq5018/check-cpu.sh optimized-ipq5018/entrypoint-optimized.sh \
+            optimized-ipq5018/test-guard.py optimized-ipq5018/network-ci.sh; do
+            test -s "$f"
+          done
+          for f in entrypoint-native3.sh lite-armv7/*.sh optimized-ipq5018/check-cpu.sh optimized-ipq5018/entrypoint-optimized.sh; do
+            sh -n "$f"
+          done
+          bash -n optimized-ipq5018/network-ci.sh
+          python3 optimized-ipq5018/test-guard.py | tee results/cpu-guard.txt
+          python3 -c 'import math,sys; v=float(sys.argv[1]); assert math.isfinite(v) and v >= 0' "$FREE_MIB"
       - uses: docker/setup-qemu-action@v3
         with:
           platforms: arm
       - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build experimental IPQ5018 image
+      - name: Build runtime base only (no Rust)
         uses: docker/build-push-action@v6
         with:
           context: .
           file: Dockerfile.native3-optimized-ipq5018
+          target: runtime-base
+          platforms: linux/arm/v7
+          load: true
+          push: false
+          provenance: false
+          sbom: false
+          tags: aether-native3-opt-ipq5018-armv7:preflight
+      - name: Preflight CI networking
+        id: preflight
+        shell: bash
+        run: |
+          set -euo pipefail
+          if bash optimized-ipq5018/network-ci.sh "$PREFLIGHT_IMAGE" results/network-preflight.txt; then
+            echo "passed=true" >> "$GITHUB_OUTPUT"
+            echo "CI base networking: PASS" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "passed=false" >> "$GITHUB_OUTPUT"
+            echo "CI base networking: NOT VALIDATED (see diagnostics; candidate archive can still be built)" >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning::CI base networking failed; not a RouterOS compatibility test."
+          fi
+      - name: Build experimental IPQ5018 image
+        if: ${{ !inputs.preflight_only }}
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.native3-optimized-ipq5018
+          target: final
           platforms: linux/arm/v7
           load: true
           push: false
           provenance: false
           sbom: false
           tags: aether-native3-opt-ipq5018-armv7:test
+          cache-from: type=gha,scope=ipq5018-armv7
+          cache-to: type=gha,scope=ipq5018-armv7,mode=max,ignore-error=true
       - name: Verify architecture and collect build provenance
+        if: ${{ !inputs.preflight_only }}
         shell: bash
         run: |
-          set -euo pipefail
-          mkdir -p results
+          set -euxo pipefail
           test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$LOCAL_IMAGE")" = linux/arm
           for f in ldd.txt debian-packages.tsv optimized-build.txt cargo-tree.txt; do
             docker run --rm --platform linux/arm/v7 --entrypoint cat "$LOCAL_IMAGE" "/usr/share/aether-lite/$f" > "results/$f"
@@ -55,46 +101,65 @@ jobs:
           docker run --rm --platform linux/arm/v7 --entrypoint apk "$LOCAL_IMAGE" info -vv > results/alpine-packages.txt
           docker run --rm --platform linux/arm/v7 --entrypoint /usr/local/bin/aether "$LOCAL_IMAGE" --help > results/aether-help.txt
           docker run --rm --platform linux/arm/v7 --entrypoint sha256sum "$LOCAL_IMAGE" /usr/local/bin/aether /usr/local/bin/entrypoint-native.sh > results/optimized.sha256
-          python3 optimized-ipq5018/test-guard.py
-      - name: Test networking tools in isolated namespace (not a RouterOS tunnel test)
-        shell: bash
+      - name: Export candidate Docker archive before kernel and size gates
+        if: ${{ !inputs.preflight_only }}
         run: |
           set -euo pipefail
-          docker run --rm --platform linux/arm/v7 --network none --cap-add NET_ADMIN \
-            --entrypoint /bin/sh "$LOCAL_IMAGE" -ec '
-              if ! iptables -L -n >/dev/null 2>&1 || ! iptables -t nat -L -n >/dev/null 2>&1 || ! ip6tables -L -n >/dev/null 2>&1; then
-                ln -sf /usr/sbin/iptables-legacy /usr/sbin/iptables
-                ln -sf /usr/sbin/ip6tables-legacy /usr/sbin/ip6tables
-              fi
-              iptables -P FORWARD DROP
-              ip6tables -P FORWARD DROP
-              ip link add testwan type dummy
-              ip link add tun0 type dummy
-              iptables -A FORWARD -i testwan -o tun0 -j ACCEPT
-              iptables -A FORWARD -i tun0 -o testwan -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-              iptables -t nat -A POSTROUTING -o tun0 -j MASQUERADE
-              iptables -t mangle -A FORWARD -o tun0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
-              ip -4 route replace blackhole default metric 32767 table 200
-              ip -4 rule add pref 1000 iif testwan lookup 200
-              ip -4 rule add pref 1001 oif tun0 lookup 200
-              ip -4 route show table 200
-              ip -4 rule show
-              ping -4 -I lo -c 1 -W 2 127.0.0.1
-              iptables -S FORWARD
-              iptables -t nat -S
-              iptables -t mangle -S
-            ' | tee results/network-tools.txt
+          docker save -o aether-native3-opt-ipq5018-armv7.tar "$LOCAL_IMAGE"
+          sha256sum aether-native3-opt-ipq5018-armv7.tar | tee results/archive.sha256
+      - name: Upload candidate archive (not RouterOS validated)
+        if: ${{ !inputs.preflight_only }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: native3-opt-ipq5018-armv7-candidate
+          path: aether-native3-opt-ipq5018-armv7.tar
+          compression-level: 6
+          if-no-files-found: error
       - name: Measure extracted size and enforce NAND budget
+        if: ${{ !inputs.preflight_only }}
+        id: size
         shell: bash
         run: |
           set -euo pipefail
           id="$(docker create --platform linux/arm/v7 "$LOCAL_IMAGE")"
-          trap 'docker rm -f "$id" >/dev/null' EXIT
+          trap 'docker rm -f "$id" >/dev/null; rm -f rootfs.tar rootfs.tar.gz' EXIT
           docker export "$id" -o rootfs.tar
           bytes="$(docker image inspect --format '{{.Size}}' "$LOCAL_IMAGE")"
-          python3 lite-armv7/measure.py rootfs.tar --image-bytes "$bytes" --free-mib "$FREE_MIB" --output results/size-report.json
-          cat results/size-report.json >> "$GITHUB_STEP_SUMMARY"
-          rm -f rootfs.tar rootfs.tar.gz
+          rc=0
+          python3 lite-armv7/measure.py rootfs.tar --image-bytes "$bytes" --free-mib "$FREE_MIB" --output results/size-report.json || rc=$?
+          if test -s results/size-report.json; then
+            cat results/size-report.json >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if test "$rc" = 0; then
+            echo "passed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "passed=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Size gate failed; do not install before reviewing free space."
+          fi
+      - name: Test final image networking in isolated namespace
+        if: ${{ !inputs.preflight_only }}
+        id: network
+        shell: bash
+        run: |
+          set -euo pipefail
+          if bash optimized-ipq5018/network-ci.sh "$LOCAL_IMAGE" results/network-tools.txt; then
+            echo "passed=true" >> "$GITHUB_OUTPUT"
+            echo "Final CI networking: PASS (not RouterOS validated)" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "passed=false" >> "$GITHUB_OUTPUT"
+            echo "Final CI networking: NOT VALIDATED. Candidate archive retained." >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning::Final CI networking did not pass; publishing is blocked."
+          fi
+      - name: Gate final status and registry publishing
+        if: ${{ !inputs.preflight_only }}
+        shell: bash
+        env:
+          SIZE_OK: ${{ steps.size.outputs.passed }}
+          NETWORK_OK: ${{ steps.network.outputs.passed }}
+        run: |
+          set -eu
+          test "$SIZE_OK" = true || { echo "::error::Size validation failed; see candidate artifact and diagnostics."; exit 1; }
+          test "$NETWORK_OK" = true || { echo "::error::Network validation failed in CI; candidate archive is available for controlled RouterOS testing, not registry publishing."; exit 3; }
       - name: Upload diagnostics
         if: always()
         uses: actions/upload-artifact@v4
@@ -102,16 +167,14 @@ jobs:
           name: native3-opt-ipq5018-armv7-diagnostics
           path: results/
           if-no-files-found: warn
-      - name: Export offline Docker archive after checks
-        run: docker save -o aether-native3-opt-ipq5018-armv7.tar "$LOCAL_IMAGE"
-      - name: Upload installable image archive
-        uses: actions/upload-artifact@v4
+      - uses: docker/login-action@v3
+        if: ${{ !inputs.preflight_only && inputs.publish }}
         with:
-          name: aether-native3-opt-ipq5018-armv7-image
-          path: aether-native3-opt-ipq5018-armv7.tar
-          compression-level: 6
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
       - name: Publish only experimental tag after checks
-        if: inputs.publish
+        if: ${{ !inputs.preflight_only && inputs.publish }}
         run: |
           docker tag "$LOCAL_IMAGE" "$LITE_TAG"
           docker push "$LITE_TAG"
