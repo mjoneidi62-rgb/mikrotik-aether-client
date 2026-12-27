@@ -1,0 +1,29 @@
+# syntax=docker/dockerfile:1
+# Repackage the exact already-built Native3 ARM64 binary; no Rust/Go rebuild.
+ARG NATIVE3_IMAGE=ghcr.io/mjoneidi62-rgb/mikrotik-aether-client:v2.5.0-native-alpha.3-arm64
+FROM ${NATIVE3_IMAGE} AS original
+USER root
+COPY lite/collect-runtime.sh /tmp/collect-runtime.sh
+RUN /bin/sh /tmp/collect-runtime.sh
+
+FROM alpine:3.23 AS lite
+ARG NATIVE3_IMAGE
+LABEL org.opencontainers.image.title="Aether Native Alpha 3 Alpine Lite ARM64" \
+      org.opencontainers.image.version="2.5.0-native-alpha.3-lite-arm64" \
+      org.opencontainers.image.source="https://github.com/mjoneidi62-rgb/mikrotik-aether-client" \
+      org.opencontainers.image.base.name="${NATIVE3_IMAGE}"
+# Both backends: stock entrypoint tests nft and falls back to legacy.
+# iputils-ping is mandatory for the Native3 watchdog.
+RUN apk add --no-cache ca-certificates iproute2-minimal iptables iptables-legacy iputils-ping \
+    && mkdir -p /data \
+    && printf 'passwd: files\ngroup: files\nshadow: files\nhosts: files dns\n' > /etc/nsswitch.conf
+COPY --from=original /out/ /
+WORKDIR /data
+# Test the actual ELF and tools in the final runtime; no gcompat, no alternate loader wrapper.
+RUN test "$(uname -m)" = aarch64 \
+    && /bin/sh -n /usr/local/bin/entrypoint-native.sh \
+    && /usr/local/bin/aether --help >/dev/null \
+    && ip -V && ping -V \
+    && iptables --version && ip6tables --version \
+    && iptables-legacy --version && ip6tables-legacy --version
+ENTRYPOINT ["/usr/local/bin/entrypoint-native.sh"]
