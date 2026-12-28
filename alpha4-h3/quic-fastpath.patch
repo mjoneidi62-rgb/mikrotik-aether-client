@@ -1,0 +1,178 @@
+--- a/aether/src/quic.rs
++++ b/aether/src/quic.rs
+@@ -307,6 +307,61 @@
+     })
+ }
+ 
++// Only enabled by the existing Linux Native TUN mode. No wire-format changes.
++fn h3_fast_settings() -> (bool, usize, bool) {
++    let native = crate::settings::flag("AETHER_NATIVE_TUN");
++    let fast = native && crate::settings::var("AETHER_H3_FASTPATH").as_deref() != Ok("0");
++    let batch = if fast {
++        crate::settings::var("AETHER_H3_RX_BATCH").ok()
++            .and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).clamp(1, 8)
++    } else { 1 };
++    (fast, batch, native && crate::settings::flag("AETHER_H3_METRICS"))
++}
++
++#[derive(Default)]
++struct H3Perf {
++    rx_events: u64,
++    rx_packets: u64,
++    rx_bytes: u64,
++    rx_errors: u64,
++    recv_us: u128,
++    drain_us: u128,
++    flush_us: u128,
++    flush_calls: u64,
++}
++impl H3Perf {
++    fn report(&mut self) {
++        log::info!("[alpha4-h3] rx_events={} udp_rx={} udp_bytes={} recv_errors={} recv_wall_us={} drain_wall_us={} flush_wall_us={} flush_calls={}",
++            self.rx_events, self.rx_packets, self.rx_bytes, self.rx_errors, self.recv_us,
++            self.drain_us, self.flush_us, self.flush_calls);
++        *self = Self::default();
++    }
++}
++
++fn receive_one(conn: &mut quiche::Connection, packet: NetPacket, fast: bool, perf: &mut Option<H3Perf>) {
++    let (to_local, from, mut data) = packet;
++    let started = perf.as_ref().map(|_| Instant::now());
++    let bytes = data.len();
++    // Header parsing is used only for tracing, not to route or validate a packet.
++    if !fast || log::log_enabled!(log::Level::Trace) {
++        let mut hdr_buf = data.clone();
++        if let Ok(hdr) = quiche::Header::from_slice(&mut hdr_buf, quiche::MAX_CONN_ID_LEN) {
++            log::trace!("recv {} bytes type={:?} version=0x{:x} from {}", data.len(), hdr.ty, hdr.version, from);
++        }
++    }
++    let info = quiche::RecvInfo { from, to: to_local };
++    let failed = match conn.recv(&mut data, info) {
++        Ok(_) => false,
++        Err(e) => { log::trace!("recv error: {e}"); true }
++    };
++    if let (Some(p), Some(t)) = (perf.as_mut(), started) {
++        p.rx_packets += 1;
++        p.rx_bytes += bytes as u64;
++        if failed { p.rx_errors += 1; }
++        p.recv_us += t.elapsed().as_micros();
++    }
++}
++
+ pub async fn run(
+     cfg: TunnelConfig,
+     mut internals: Internals,
+@@ -347,6 +402,15 @@
+     })?;
+ 
+     let datagram = cfg.datagram_budget();
++    let (fast, batch, metrics) = h3_fast_settings();
++    let mut perf = metrics.then(H3Perf::default);
++    let mut perf_tick = tokio::time::interval(Duration::from_secs(10));
++    perf_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
++    perf_tick.reset();
++    let mut send_buf = if fast { vec![0u8; datagram] } else { Vec::new() };
++    if crate::settings::flag("AETHER_NATIVE_TUN") {
++        log::info!("[alpha4-h3] fastpath={fast} rx_batch={batch} metrics={metrics}");
++    }
+     config.set_max_send_udp_payload_size(datagram);
+     config.set_max_recv_udp_payload_size(datagram);
+ 
+@@ -368,7 +432,7 @@
+         noize::pre_handshake(sock.as_ref(), peer, &cfg.noize).await;
+     }
+ 
+-    flush(&mut conn, &sockets, datagram, &mut kept).await?;
++    flush(&mut conn, &sockets, datagram, &mut kept, fast, &mut send_buf).await?;
+ 
+     let mut out_buf = vec![0u8; 65535];
+     let mut keepalive_interval = tokio::time::interval(Duration::from_secs(20));
+@@ -422,14 +486,23 @@
+                 }
+             }
+ 
+-            Some((to_local, from, mut data)) = net_rx.recv() => {
+-                let mut hdr_buf = data.clone();
+-                if let Ok(hdr) = quiche::Header::from_slice(&mut hdr_buf, quiche::MAX_CONN_ID_LEN) {
+-                    log::trace!("recv {} bytes type={:?} version=0x{:x} from {}", data.len(), hdr.ty, hdr.version, from);
+-                }
+-                let info = quiche::RecvInfo { from, to: to_local };
+-                if let Err(e) = conn.recv(&mut data, info) {
+-                    log::trace!("recv error: {e}");
++            _ = perf_tick.tick(), if metrics => {
++                if let Some(p) = perf.as_mut() { p.report(); }
++            }
++
++            Some(packet) = net_rx.recv() => {
++                if let Some(p) = perf.as_mut() { p.rx_events += 1; }
++                receive_one(&mut conn, packet, fast, &mut perf);
++                // Only drain packets already queued, after validation. Never wait to fill a batch.
++                // During startup, reconnect or close use the original single-packet path.
++                if ready_fired && !conn.is_closed() && !conn.is_draining() {
++                    for _ in 1..batch {
++                        if conn.is_closed() || conn.is_draining() { break; }
++                        match net_rx.try_recv() {
++                            Ok(packet) => receive_one(&mut conn, packet, fast, &mut perf),
++                            Err(_) => break,
++                        }
++                    }
+                 }
+             }
+ 
+@@ -517,7 +590,11 @@
+             }
+         }
+ 
++        let drain_started = perf.as_ref().map(|_| Instant::now());
+         let got_data = drain_datagrams(&mut conn, req_stream, &internals.inbound_tx, &mut out_buf);
++        if let (Some(p), Some(t)) = (perf.as_mut(), drain_started) {
++            p.drain_us += t.elapsed().as_micros();
++        }
+ 
+         if got_data && !ready_fired {
+             validate_successes += 1;
+@@ -542,7 +619,12 @@
+             }
+         }
+ 
+-        flush(&mut conn, &sockets, datagram, &mut kept).await?;
++        let flush_started = perf.as_ref().map(|_| Instant::now());
++        flush(&mut conn, &sockets, datagram, &mut kept, fast, &mut send_buf).await?;
++        if let (Some(p), Some(t)) = (perf.as_mut(), flush_started) {
++            p.flush_us += t.elapsed().as_micros();
++            p.flush_calls += 1;
++        }
+ 
+         // A handshake turned down for its ECH key is made again at once: the alert that
+         // says so is final as soon as it is sent, and the connection need not drain first.
+@@ -567,7 +649,7 @@
+                 h3_conn = None;
+                 req_stream = None;
+                 capsules = CapsuleParser::new();
+-                flush(&mut conn, &sockets, datagram, &mut kept).await?;
++                flush(&mut conn, &sockets, datagram, &mut kept, fast, &mut send_buf).await?;
+                 continue;
+             }
+         }
+@@ -764,11 +846,19 @@
+     sockets: &HashMap<SocketAddr, Arc<UdpSocket>>,
+     datagram: usize,
+     kept: &mut KeptOpen,
++    fast: bool,
++    scratch: &mut Vec<u8>,
+ ) -> Result<()> {
+-    let mut out = vec![0u8; datagram];
++    let mut fallback = Vec::new();
++    let out = if fast {
++        scratch.as_mut_slice()
++    } else {
++        fallback.resize(datagram, 0);
++        fallback.as_mut_slice()
++    };
+ 
+     loop {
+-        match conn.send(&mut out) {
++        match conn.send(out) {
+             Ok((write, send_info)) => {
+                 if let Some(sock) = sockets.get(&send_info.from) {
+                     let to = crate::upstream::relay_target(send_info.from, send_info.to);
